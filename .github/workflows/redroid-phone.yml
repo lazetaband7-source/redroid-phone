@@ -1,0 +1,323 @@
+name: Redroid Phone — HP ketiga (game)
+
+# HP ketiga buat tes mod game: runner ARM64 GitHub Actions + Redroid 13 64-bit-only (Android-in-Docker).
+# Pola yang terbukti: kirikiroid2-web (adb+Frida di ubuntu-24.04-arm).
+# Redroid 11 tidak bisa boot di kernel 7.0 runner (tanpa node binder + tanpa modul ashmem),
+# jadi pakai Redroid 13 64only yang tidak butuh ashmem.
+# Gratis ongoing di repo PUBLIK (tanpa cap menit), tanpa kartu, daftar cuma akun GitHub.
+# Tiap run itu HP baru (ephemeral); hasil tes diunduh sebagai artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "URL unduhan langsung APK yang mau dites"
+        required: true
+        type: string
+      wait_seconds:
+        description: "Tunggu berapa detik sesudah game dibuka sebelum screenshot"
+        required: false
+        default: "45"
+        type: string
+      taps:
+        description: "Tap otomatis sesudah tunggu, format 'x,y,tunggu; x,y,tunggu' (koordinat layar logis)"
+        required: false
+        default: ""
+        type: string
+      live:
+        description: "Sesi live via tmate (SSH) sesudah tes — buat kendali manual"
+        required: false
+        default: false
+        type: boolean
+      frida_test:
+        description: "Uji hook Frida scripted di runner (tanpa tmate): attach ke gadget, tap tombol, cek hasil"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  REDROID_IMAGE: redroid/redroid:13.0.0_64only-latest
+  SERIAL: localhost:5555
+
+jobs:
+  test-apk:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Android binder
+        run: |
+          set -x
+          uname -a
+          # Kernel 7.0 di runner ini tidak lagi membuat node binder otomatis.
+          # `modprobe binder_linux num_binders=3` (cara lama, dari kirikiroid2-web)
+          # cuma memuat modul, tapi /dev/binderfs tetap kosong (cuma binder-control
+          # + features) dan Redroid mati seketika tanpa node binder.
+          # Perbaiki: muat ulang modul dengan devices=, lalu verifikasi node-nya ada.
+          sudo modprobe -r binder_linux 2>/dev/null || true
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || sudo modprobe binder_linux || true
+          sudo modprobe ashmem_linux || true
+          sudo mkdir -p /dev/binderfs
+          mountpoint -q /dev/binderfs || sudo mount -t binder binder /dev/binderfs
+          ls -la /dev/binderfs
+          if [ ! -e /dev/binderfs/binder ] || [ ! -e /dev/binderfs/hwbinder ] || [ ! -e /dev/binderfs/vndbinder ]; then
+            echo "node binder belum ada, buat lewat binder-control (BINDER_CTL_ADD)"
+            cat > /tmp/mkbinder.c <<'EOF'
+          #define _GNU_SOURCE
+          #include <stdio.h>
+          #include <string.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <sys/ioctl.h>
+          struct binderfs_device {
+            char name[256];
+            unsigned int major;
+            unsigned int minor;
+          };
+          #define BINDER_CTL_ADD _IOWR('b', 1, struct binderfs_device)
+          int main(int argc, char **argv) {
+            int fd = open("/dev/binderfs/binder-control", O_RDWR);
+            if (fd < 0) { perror("open binder-control"); return 1; }
+            for (int i = 1; i < argc; i++) {
+              struct binderfs_device dev;
+              memset(&dev, 0, sizeof(dev));
+              strncpy(dev.name, argv[i], 255);
+              if (ioctl(fd, BINDER_CTL_ADD, &dev) < 0) { perror(argv[i]); return 1; }
+              printf("created %s (%u:%u)\n", dev.name, dev.major, dev.minor);
+            }
+            return 0;
+          }
+          EOF
+            gcc -O2 -o /tmp/mkbinder /tmp/mkbinder.c
+            sudo /tmp/mkbinder binder hwbinder vndbinder
+            ls -la /dev/binderfs
+          fi
+          test -e /dev/binderfs/binder || { echo "::error::node /dev/binderfs/binder tidak ada" >&2; exit 1; }
+          test -e /dev/binderfs/hwbinder || { echo "::error::node /dev/binderfs/hwbinder tidak ada" >&2; exit 1; }
+          test -e /dev/binderfs/vndbinder || { echo "::error::node /dev/binderfs/vndbinder tidak ada" >&2; exit 1; }
+
+      - name: Install adb + tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends adb xz-utils curl
+          adb version
+
+      - name: Start Redroid container
+        run: |
+          set -x
+          docker pull "${REDROID_IMAGE}"
+          # --network=host supaya `adb connect localhost:5555` nyambung ke adbd Redroid.
+          # Tanpa --rm: kalau container mati, jenazahnya tinggal buat diperiksa
+          # (docker inspect + docker logs + dmesg) sebelum dibersihkan di step Stop.
+          docker run -d --name redroid --privileged --network=host "${REDROID_IMAGE}"
+          # Tunggu boot: adb connect + sys.boot_completed=1.
+          for i in $(seq 1 60); do
+            sleep 5
+            if adb connect localhost:5555 2>&1 | grep -qE 'connected|already'; then
+              bc=$(adb -s localhost:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')
+              echo "boot_completed=${bc} (attempt ${i}/60)"
+              if [ "${bc}" = "1" ]; then
+                echo "Redroid ready"
+                break
+              fi
+            fi
+            if [ "${i}" = "60" ]; then
+              echo "::error::Redroid tidak boot dalam 5 menit" >&2
+              docker ps -a >&2 || true
+              docker inspect redroid >&2 || true
+              docker logs redroid >&2 || true
+              sudo dmesg 2>/dev/null | tail -60 >&2 || true
+              exit 1
+            fi
+          done
+          adb devices -l
+          adb -s localhost:5555 shell getprop ro.product.cpu.abi
+
+      - name: Download APK
+        run: |
+          set -euo pipefail
+          URL="${{ inputs.apk_url }}"
+          # Link Drive mentah (drive.google.com/file/d/<ID>/view) mengunduh
+          # halaman HTML, bukan APK — ubah otomatis ke direct download
+          # (berfungsi kalau file di-share "Anyone with the link";
+          # confirm=t melewati halaman warning virus-scan buat file gede).
+          if echo "$URL" | grep -q "drive.google.com"; then
+            ID=$(echo "$URL" | sed -nE 's#.*drive\.google\.com/file/d/([^/?]+).*#\1#p')
+            if [ -z "$ID" ]; then
+              ID=$(echo "$URL" | sed -nE 's#.*[?&]id=([^&]+).*#\1#p')
+            fi
+            if [ -z "$ID" ]; then
+              echo "::error::link Drive tapi file ID tidak ketemu di URL" >&2
+              exit 1
+            fi
+            echo "Drive link terdeteksi, file ID: ${ID}"
+            URL="https://drive.usercontent.google.com/download?id=${ID}&export=download&confirm=t"
+          fi
+          curl -L --fail -o /tmp/app.apk "$URL"
+          # Verifikasi: APK itu ZIP (2 byte pertama "PK"). Kalau yang
+          # keunduh HTML (mis. file belum di-share publik), gagal keras.
+          MAGIC=$(head -c 2 /tmp/app.apk)
+          if [ "$MAGIC" != "PK" ]; then
+            echo "::error::unduhan bukan APK (kemungkinan halaman HTML — cek sharing file)" >&2
+            head -c 300 /tmp/app.apk >&2
+            echo >&2
+            exit 1
+          fi
+          ls -lh /tmp/app.apk
+
+      - name: Install + launch + screenshot
+        id: test
+        run: |
+          set -euo pipefail
+          export ANDROID_SERIAL=localhost:5555
+          adb -s "${ANDROID_SERIAL}" shell pm list packages -3 | sort > /tmp/before.txt
+          adb -s "${ANDROID_SERIAL}" install -r -g /tmp/app.apk
+          adb -s "${ANDROID_SERIAL}" shell pm list packages -3 | sort > /tmp/after.txt
+          PKG=$(comm -13 /tmp/before.txt /tmp/after.txt | head -1 | cut -d: -f2 | tr -d '\r')
+          echo "package=${PKG}"
+          echo "package=${PKG}" >> "$GITHUB_OUTPUT"
+          mkdir -p out
+          # Izin overlay dikasih dulu SEBELUM launch (pelajaran dari Musel):
+          # menu mod melayang butuh SYSTEM_ALERT_WINDOW; kalau belum dikasih,
+          # game bisa kelempar ke halaman Settings di tengah init lalu crash.
+          adb -s "${ANDROID_SERIAL}" shell appops set --uid "${PKG}" SYSTEM_ALERT_WINDOW allow || true
+          # Luncurkan: monkey dulu (cara standar per paket). Monkey pernah exit 251
+          # tanpa pesan di Redroid ini, jadi jangan biarkan exit code-nya mematikan step.
+          # Fallback: cari launcher activity lalu am start.
+          adb -s "${ANDROID_SERIAL}" shell monkey -p "${PKG}" -c android.intent.category.LAUNCHER 1 || echo "monkey gagal, lanjut fallback"
+          ACT=$(adb -s "${ANDROID_SERIAL}" shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "${PKG}" 2>/dev/null | tail -1 | tr -d '\r')
+          echo "launcher activity: ${ACT}"
+          if [ -n "${ACT}" ] && [ "${ACT}" != "No activity found" ]; then
+            adb -s "${ANDROID_SERIAL}" shell am start -n "${ACT}" || true
+          fi
+          sleep "${{ inputs.wait_seconds }}"
+          # Screenshot keadaan awal, lalu tap otomatis kalau input taps diisi.
+          # Format taps: "x,y,tunggu; x,y,tunggu" — koordinat layar logis
+          # (landscape 1280x720 kalau game-nya landscape).
+          adb -s "${ANDROID_SERIAL}" shell screencap -p /sdcard/shot0.png
+          adb -s "${ANDROID_SERIAL}" pull /sdcard/shot0.png out/shot0.png || true
+          TAPS="${{ inputs.taps }}"
+          if [ -n "$TAPS" ]; then
+            OLDIFS="$IFS"; IFS=';'
+            for spec in $TAPS; do
+              IFS=',' read -r tx ty tw <<< "$spec" || true
+              [ -z "${tx:-}" ] && continue
+              echo "tap ${tx},${ty} lalu tunggu ${tw:-2} detik"
+              adb -s "${ANDROID_SERIAL}" shell input tap "$tx" "$ty" || true
+              sleep "${tw:-2}" || true
+            done
+            IFS="$OLDIFS"
+          fi
+          adb -s "${ANDROID_SERIAL}" shell screencap -p /sdcard/shot1.png
+          adb -s "${ANDROID_SERIAL}" pull /sdcard/shot1.png out/shot1.png
+          adb -s "${ANDROID_SERIAL}" shell dumpsys activity activities > out/dumpsys.txt || true
+          adb -s "${ANDROID_SERIAL}" logcat -d > out/logcat.txt || true
+          # Hitung fatal exception di logcat (pelajaran dari Musel): proses masih
+          # hidup belum tentu sehat — 0 fatal = bersih.
+          grep -c "FATAL EXCEPTION" out/logcat.txt > out/fatal.txt || echo "0" > out/fatal.txt
+          echo "fatal exceptions: $(cat out/fatal.txt)"
+          if adb -s "${ANDROID_SERIAL}" shell pidof "${PKG}" | grep -q '[0-9]'; then
+            echo "RUNNING" > out/verdict.txt
+            echo "verdict=RUNNING" >> "$GITHUB_OUTPUT"
+          else
+            echo "CRASHED" > out/verdict.txt
+            echo "verdict=CRASHED" >> "$GITHUB_OUTPUT"
+          fi
+          cat out/verdict.txt
+
+      - name: Frida hook test (scripted)
+        if: ${{ inputs.frida_test }}
+        run: |
+          set -euo pipefail
+          export ANDROID_SERIAL=localhost:5555
+          # frida-tools 14.13.2 = pasangan frida core 17.27.4 (gadget di APK).
+          # Pakai venv (pip runner terlalu tua buat --break-system-externally-managed).
+          if ! python3 -m venv /tmp/frida-venv 2>/dev/null; then
+            sudo apt-get install -y --no-install-recommends python3-venv
+            python3 -m venv /tmp/frida-venv
+          fi
+          /tmp/frida-venv/bin/pip install -q "frida-tools==14.13.2" "frida==17.27.4" 2>&1 | tail -2
+          # frida core HARUS sama persis dengan gadget di APK (17.27.4):
+          # frida-tools saja tidak mengunci core-nya, pip bisa ambil yang lebih baru.
+          export PATH="/tmp/frida-venv/bin:$PATH"
+          frida --version
+          # Gadget mendengarkan di 127.0.0.1:27042 di dalam HP; forward ke runner.
+          # Host pakai 27043: 27042 di runner kadang sudah terpakai (bind gagal).
+          adb -s "${ANDROID_SERIAL}" forward tcp:27043 tcp:27042
+          # Attach + jalankan hook (frida-test/hook.js dari repo), log ke out/frida.log.
+          # Gadget menerima SATU client per start proses — jangan attach dua kali.
+          frida -H 127.0.0.1:27043 Gadget -l frida-test/hook.js > out/frida.log 2>&1 &
+          FRIDA_PID=$!
+          sleep 12
+          # Cari tombol CHECK PREMIUM dari dump UI, tap tengahnya (koordinat
+          # dihitung dari bounds, bukan ditebak — layout bisa beda antar HP).
+          adb -s "${ANDROID_SERIAL}" shell uiautomator dump /sdcard/uidump.xml
+          adb -s "${ANDROID_SERIAL}" pull /sdcard/uidump.xml out/uidump-before.xml
+          TAP=$(python3 - <<'EOF'
+          import re
+          s = open('out/uidump-before.xml').read()
+          m = re.search(r'<node[^>]*text="CHECK PREMIUM"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', s)
+          assert m, "tombol CHECK PREMIUM tidak ketemu di dump"
+          x1, y1, x2, y2 = map(int, m.groups())
+          print(f"{(x1+x2)//2} {(y1+y2)//2}")
+          EOF
+          )
+          echo "tap tombol di: $TAP"
+          adb -s "${ANDROID_SERIAL}" shell input tap $TAP
+          sleep 3
+          adb -s "${ANDROID_SERIAL}" shell screencap -p /sdcard/shot2.png
+          adb -s "${ANDROID_SERIAL}" pull /sdcard/shot2.png out/shot2.png
+          adb -s "${ANDROID_SERIAL}" shell uiautomator dump /sdcard/uidump2.xml
+          adb -s "${ANDROID_SERIAL}" pull /sdcard/uidump2.xml out/uidump-after.xml
+          kill $FRIDA_PID || true
+          sleep 1
+          # Verdict: hook terpasang + hook fire (listener terima send()) + UI jadi YES.
+          HOOK_INSTALLED=$(grep -c "hook installed" out/frida.log || true)
+          HOOK_FIRED=$(grep -c "hook fired" out/frida.log || true)
+          UI_YES=$(grep -c "Premium: YES" out/uidump-after.xml || true)
+          {
+            echo "hook_installed=${HOOK_INSTALLED}"
+            echo "hook_fired=${HOOK_FIRED}"
+            echo "ui_premium_yes=${UI_YES}"
+            if [ "${HOOK_INSTALLED}" -ge 1 ] && [ "${HOOK_FIRED}" -ge 1 ] && [ "${UI_YES}" -ge 1 ]; then
+              echo "FRIDA_HOOK_OK"
+            else
+              echo "FRIDA_HOOK_FAIL"
+            fi
+          } | tee out/frida-verdict.txt
+          grep -q "FRIDA_HOOK_OK" out/frida-verdict.txt
+
+      - name: Cek tmate bisa dipakai?
+        id: cek-tmate
+        if: ${{ inputs.live }}
+        run: |
+          # Runner GitHub TIDAK BISA resolve tmate.io (DNS-GAGAL, terbukti
+          # run 46306052694) — action-tmate akan diam selamanya sesudah apt
+          # karena sesinya tidak pernah terbentuk. Cek dulu 10 detik;
+          # kalau DNS mati, lewati tmate supaya run tidak gantung 6 jam.
+          if getent hosts ssh.tmate.io > /dev/null 2>&1; then
+            echo "bisa=true" >> "$GITHUB_OUTPUT"
+            echo "TMATE-OK: ssh.tmate.io bisa di-resolve, lanjut ke tmate."
+          else
+            echo "bisa=false" >> "$GITHUB_OUTPUT"
+            echo "TMATE-SKIP: ssh.tmate.io tidak bisa di-resolve dari runner ini — lewati sesi live (key SSH tetap terdaftar, yang rusak jalurnya bukan key-nya)."
+          fi
+
+      - name: Live session (tmate)
+        if: ${{ inputs.live && steps.cek-tmate.outputs.bisa == 'true' }}
+        uses: mxschmitt/action-tmate@v3
+        with:
+          limit-access-to-actor: true
+
+      - name: Upload hasil tes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hasil-tes
+          path: out/
+          retention-days: 7
+
+      - name: Stop Redroid
+        if: always()
+        run: docker rm -f redroid || true
