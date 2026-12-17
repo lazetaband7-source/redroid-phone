@@ -23,8 +23,9 @@ Tiap run = HP baru (ephemeral):
    file harus di-share "Anyone with the link") — workflow mengubah otomatis ke
    direct download + lewati warning virus-scan, dan gagal keras kalau yang
    keunduh ternyata halaman HTML.
-3. APK diinstal, dibuka, ditunggu, lalu diambil screenshot + logcat + status
-   proses (RUNNING / CRASHED) sebagai artifact `hasil-tes`. Izin overlay
+3. APK diinstal (tanpa grant semua izin; izin overlay saja), dibuka, ditunggu,
+   lalu diambil screenshot + ekor logcat + status proses (RUNNING / CRASHED)
+   sebagai artifact `hasil-tes`. Izin overlay
    dikasih dulu sebelum launch (biar menu mod melayang tidak menendang game
    ke Settings); verdict dilengkapi hitung `FATAL EXCEPTION` di logcat.
 4. Kalau `live: true`, sesudah tes ada sesi tmate (SSH, maks 6 jam) buat kendali
@@ -44,10 +45,10 @@ mentah), `wait_seconds` (default 45), `taps` (opsional, format
 `x,y,tunggu; x,y,tunggu` buat tap otomatis sesudah tunggu), centang `live`
 kalau mau sesi SSH, centang `frida_test` kalau mau uji hook Frida scripted
 (attach ke gadget di port 27042, jalankan `frida-test/hook.js`, tap tombol,
-cek hasil — bukti: `frida.log`, `frida-verdict.txt`, `uidump-before/after.xml`,
-`shot2.png`) → Run. Hasilnya di bagian Artifacts run itu (`hasil-tes`:
-`shot0.png` sebelum tap, `shot1.png` sesudah tap, `logcat.txt`, `dumpsys.txt`,
-`verdict.txt`, `fatal.txt`).
+cek hasil — bukti: `frida.log` (ekor log), `frida-verdict.txt`, `shot2.png`)
+→ Run. Hasilnya di bagian Artifacts run itu (`hasil-tes`: `shot0.png` sebelum
+tap, `shot1.png` sesudah tap, `logcat-tail.txt`, `activity.txt`,
+`verdict.txt`, `fatal.txt`), tersimpan 2 hari.
 - **Sesi live (tmate) butuh SSH public key di profil GitHub pemicu run**
   (Settings → SSH and GPG keys). Tanpa itu tmate gagal: `No public SSH keys
   registered with <user>'s GitHub profile` (terbukti run 46298585995). Kalau
@@ -61,14 +62,34 @@ URL APK harus unduhan langsung (misal link Muse storage atau file host langsung)
 APK 650 MB muat (disk runner 14 GB), tapi JANGAN di-upload sebagai artifact
 GitHub (batas 500 MB) — selalu unduh pas runtime dari URL.
 
+## Keamanan (versi aman 2026-12-17)
+
+- Input workflow masuk lewat environment variable dan divalidasi dulu, tidak
+  disuntikkan langsung ke shell. `wait_seconds` harus angka 0-600, `taps`
+  hanya angka/koma/titik koma.
+- `apk_url` hanya boleh https ke host publik: URL berkredensial, localhost,
+  host `.local`/`.internal`, dan host yang mengarah ke IP privat/loopback/
+  link-local ditolak, termasuk sesudah redirect (maks 5 redirect, unduhan
+  maks 2 GB). Link Drive anyone-with-link tetap didukung.
+- Izin token workflow seminimal mungkin (`contents: read`). APK diinstal
+  tanpa grant semua izin; izin overlay saja yang diberikan.
+- Image Redroid terpin ke digest, versi Frida terpin, action terpin ke versi
+  mayor (checkout v4, upload-artifact v4, action-tmate v3).
+- **Artifact repo publik bisa diunduh orang lain.** Isinya sudah dipangkas
+  (screenshot, ekor logcat 500 baris, verdict) dan umurnya 2 hari, tapi
+  tetap jangan mengetes APK yang berisi data pribadi, akun yang sudah login,
+  atau rahasia apa pun. Screenshot dan log tetap bisa membocorkan isi layar.
+- Jangan pernah menaruh token, keystore, atau kredensial di repo ini atau di
+  input workflow. Sebelum push ke repo publik, pindai rahasia dulu.
+
 ## Batasan (jujur)
 
 - **GPU software** (SwiftShader) — game 3D berat bakal lemot; yang dites di sini
   terutama: instal, launch, crash/tidak, menu muncul, hook jalan (via logcat).
 - **Tanpa Play Store** — game yang wajib login Play Services bisa gagal login.
 - **Android 13** (Redroid 13 64-bit-only) — bukan Android 14/15/16.
-- **Tiap run maks 6 jam**, HP-nya hilang sesudah run selesai — data tes cuma yang
-  ada di artifact.
+- **Tiap run maks 90 menit** (timeout workflow), HP-nya hilang sesudah run
+  selesai — data tes cuma yang ada di artifact.
 - **Sesi live (tmate)** cuma bisa diakses pemicu run-nya (SSH key dia) —
   dan wajib ada SSH public key di profil GitHub-nya (lihat atas).
 
